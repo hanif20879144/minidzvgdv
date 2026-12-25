@@ -165,4 +165,74 @@ describe('TelegramAccountManager logout and cancel cleanup', () => {
     await manager.closeAll(1000);
     db.close();
   });
+
+  it('sends setTdlibParameters only once when update and getAuthorizationState race', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tam-test-'));
+    tempDirs.push(tempRoot);
+
+    const db = new AppDatabase(':memory:');
+    const fakeCredentials = {
+      isEncryptionAvailable: () => true,
+      load: () => ({ apiId: 123456, apiHash: '0123456789abcdef0123456789abcdef', updatedAt: '' }),
+      getOrCreateAccountDbKey: () => 'fake-base64-key',
+    } as unknown as CredentialStore;
+
+    let setParamsCount = 0;
+    let activeClient: FakeTdClient | null = null;
+    const manager = new TelegramAccountManager(
+      tempRoot,
+      db,
+      fakeCredentials,
+      () => {
+        const c = new FakeTdClient();
+        const origInvoke = c.invoke.bind(c);
+        c.invoke = async (request: { _: string }) => {
+          c.calls.push(request);
+          if (request._ === 'getAuthorizationState') {
+            // Simulate real TDLib emitting the update before getAuthorizationState resolves.
+            c.emitUpdate({
+              _: 'updateAuthorizationState',
+              authorization_state: { _: 'authorizationStateWaitTdlibParameters' },
+            });
+            return { _: 'authorizationStateWaitTdlibParameters' } as never;
+          }
+          if (request._ === 'setTdlibParameters') {
+            setParamsCount += 1;
+            if (setParamsCount > 1) {
+              throw new Error('Unexpected setTdlibParameters');
+            }
+            c.emitUpdate({
+              _: 'updateAuthorizationState',
+              authorization_state: { _: 'authorizationStateWaitPhoneNumber' },
+            });
+            return { _: 'ok' } as never;
+          }
+          return origInvoke(request);
+        };
+        activeClient = c;
+        return c;
+      },
+      {
+        onAuthFlowChanged: vi.fn(),
+        onAccountsChanged: vi.fn(),
+        onSyncProgress: vi.fn(),
+        onDataUpdated: vi.fn(),
+        onLog: vi.fn(),
+        appVersion: '0.1.0',
+        deviceModel: 'test',
+        systemVersion: 'test',
+        systemLanguageCode: 'en',
+      },
+    );
+
+    const snapshot = await manager.startAddAccount();
+    expect(activeClient).not.toBeNull();
+    expect(setParamsCount).toBe(1);
+    expect(snapshot.state).toBe('authorizationStateWaitPhoneNumber');
+    expect(snapshot.error).toBeNull();
+
+    await manager.closeAll(1000);
+    db.close();
+  });
 });
+

@@ -41,6 +41,8 @@ interface ManagedClient {
   isAuthorized: boolean;
   isLoggingOut: boolean;
   isClosing: boolean;
+  tdlibParamsSent: boolean;
+  tdlibParamsPromise: Promise<void> | null;
   closedPromise: Promise<void>;
   resolveClosed: () => void;
 }
@@ -151,6 +153,8 @@ export class TelegramAccountManager {
       isAuthorized: false,
       isLoggingOut: false,
       isClosing: false,
+      tdlibParamsSent: false,
+      tdlibParamsPromise: null,
       closedPromise,
       resolveClosed,
     };
@@ -180,30 +184,45 @@ export class TelegramAccountManager {
     return managed;
   }
 
-  private async sendTdlibParameters(managed: ManagedClient): Promise<void> {
-    const creds = this.credentials.load();
-    if (!creds) {
-      throw new Error('Telegram API credentials are not configured yet.');
+  private sendTdlibParameters(managed: ManagedClient): Promise<void> {
+    if (managed.tdlibParamsSent) {
+      return Promise.resolve();
     }
-    const encryptionKey = this.credentials.getOrCreateAccountDbKey(managed.accountDir);
+    if (managed.tdlibParamsPromise) {
+      return managed.tdlibParamsPromise;
+    }
 
-    await managed.client.invoke({
-      _: 'setTdlibParameters',
-      use_test_dc: false,
-      database_directory: path.join(managed.accountDir, 'db'),
-      files_directory: path.join(managed.accountDir, 'files'),
-      database_encryption_key: encryptionKey,
-      use_file_database: true,
-      use_chat_info_database: true,
-      use_message_database: false,
-      use_secret_chats: false,
-      api_id: creds.apiId,
-      api_hash: creds.apiHash,
-      system_language_code: this.callbacks.systemLanguageCode,
-      device_model: this.callbacks.deviceModel,
-      system_version: this.callbacks.systemVersion,
-      application_version: this.callbacks.appVersion,
+    const promise = (async () => {
+      const creds = this.credentials.load();
+      if (!creds) {
+        throw new Error('Telegram API credentials are not configured yet.');
+      }
+      const encryptionKey = this.credentials.getOrCreateAccountDbKey(managed.accountDir);
+
+      await managed.client.invoke({
+        _: 'setTdlibParameters',
+        use_test_dc: false,
+        database_directory: path.join(managed.accountDir, 'db'),
+        files_directory: path.join(managed.accountDir, 'files'),
+        database_encryption_key: encryptionKey,
+        use_file_database: true,
+        use_chat_info_database: true,
+        use_message_database: false,
+        use_secret_chats: false,
+        api_id: creds.apiId,
+        api_hash: creds.apiHash,
+        system_language_code: this.callbacks.systemLanguageCode,
+        device_model: this.callbacks.deviceModel,
+        system_version: this.callbacks.systemVersion,
+        application_version: this.callbacks.appVersion,
+      });
+      managed.tdlibParamsSent = true;
+    })().finally(() => {
+      managed.tdlibParamsPromise = null;
     });
+
+    managed.tdlibParamsPromise = promise;
+    return promise;
   }
 
   private handleUpdate(managed: ManagedClient, update: TdUpdate): void {
@@ -237,12 +256,18 @@ export class TelegramAccountManager {
     const desc = describeAuthorizationState(state);
 
     if (state._ === 'authorizationStateWaitTdlibParameters') {
+      if (managed.tdlibParamsSent || managed.tdlibParamsPromise) {
+        return;
+      }
       if (isPending) {
         this.emitAuthFlow(this.buildAuthFlowSnapshot(managed.accountId, state, true, null));
       }
       try {
         await this.sendTdlibParameters(managed);
       } catch (err) {
+        if (managed.isClosing) {
+          return;
+        }
         const parsed = extractTdError(err);
         this.callbacks.onLog('error', `setTdlibParameters failed: ${parsed.message}`);
         if (isPending) {
@@ -263,6 +288,9 @@ export class TelegramAccountManager {
     }
 
     if (state._ === 'authorizationStateReady') {
+      if (managed.isAuthorized) {
+        return;
+      }
       managed.isAuthorized = true;
       try {
         const me = await managed.client.invoke({ _: 'getMe' });
