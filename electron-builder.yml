@@ -1,0 +1,65 @@
+appId: com.local.telegramaccountmanager
+productName: Telegram Account Manager
+copyright: Copyright (c) 2026 Telegram Account Manager
+compression: maximum
+electronLanguages:
+  - en-US
+directories:
+  output: release
+  buildResources: resources
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - node_modules/**/*
+  - "!**/*.map"
+  - "!**/*.d.ts"
+  - "!**/*.d.cts"
+  - "!**/*.d.mts"
+  - "!**/*.md"
+  - "!src/**"
+  - "!node_modules/lucide-react/**"
+  - "!node_modules/react/**"
+  - "!node_modules/react-dom/**"
+  - "!node_modules/@tanstack/**"
+  - "!node_modules/qrcode/**"
+  - "!node_modules/@prebuilt-tdlib/types/**"
+  - "!node_modules/better-sqlite3/deps/**"
+  - "!node_modules/better-sqlite3/src/**"
+  - "!node_modules/better-sqlite3/binding.gyp"
+  - "!node_modules/better-sqlite3/prebuilds/darwin-*.node"
+  - "!node_modules/better-sqlite3/prebuilds/linux-*.node"
+  - "!node_modules/better-sqlite3/prebuilds/linuxmusl-*.node"
+  - "!node_modules/better-sqlite3/prebuilds/win32-arm64.node"
+  - "!node_modules/tdl/addon/**"
+  - "!node_modules/tdl/binding.gyp"
+  - "!node_modules/tdl/prebuilds/darwin-*/**"
+  - "!node_modules/tdl/prebuilds/linux-*/**"
+  - "!node_modules/zod/src/**"
+  - "!node_modules/zod/v4-mini/**"
+  - "!node_modules/zod/mini/**"
+asar: true
+asarUnpack:
+  - "**/*.node"
+  - "**/*.dll"
+  - "**/*.so"
+  - "**/*.dylib"
+  - "**/node_modules/@prebuilt-tdlib/**/*"
+  - "**/node_modules/better-sqlite3/**/*"
+  - "**/node_modules/tdl/**/*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: Telegram-Account-Manager-Setup.exe
+  signAndEditExecutable: false
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Telegram Account Manager
+  artifactName: Telegram-Account-Manager-Setup.exe
+  deleteAppDataOnUninstall: false
