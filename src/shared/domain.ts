@@ -394,3 +394,135 @@ export function toTelegramIdString(id: number | bigint | string): string {
   }
   return id.toString();
 }
+
+export type ParsedTelegramTarget =
+  | { kind: 'username'; value: string; normalized: string }
+  | { kind: 'invite'; value: string; normalized: string };
+
+/**
+ * Parses a Telegram @username, t.me/username, t.me/+hash, t.me/joinchat/hash, or tg://join link.
+ * Returns null if the input does not look like a valid Telegram chat target.
+ */
+export function parseTelegramTarget(raw: string): ParsedTelegramTarget | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  // tg://join?invite=HASH
+  const tgJoinMatch = /^tg:\/\/join\?invite=([A-Za-z0-9_-]{4,})$/i.exec(trimmed);
+  if (tgJoinMatch && tgJoinMatch[1]) {
+    const link = `https://t.me/+${tgJoinMatch[1]}`;
+    return { kind: 'invite', value: link, normalized: link };
+  }
+
+  // tg://resolve?domain=USERNAME
+  const tgResolveMatch = /^tg:\/\/resolve\?domain=([A-Za-z][A-Za-z0-9_]{3,31})$/i.exec(trimmed);
+  if (tgResolveMatch && tgResolveMatch[1]) {
+    return {
+      kind: 'username',
+      value: tgResolveMatch[1],
+      normalized: `@${tgResolveMatch[1]}`,
+    };
+  }
+
+  // https://t.me/+HASH or t.me/joinchat/HASH
+  const inviteMatch = /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/(?:\+|joinchat\/)([A-Za-z0-9_-]{4,})(?:\/?\?.*)?$/i.exec(
+    trimmed,
+  );
+  if (inviteMatch && inviteMatch[1]) {
+    const link = `https://t.me/+${inviteMatch[1]}`;
+    return { kind: 'invite', value: link, normalized: link };
+  }
+
+  // https://t.me/USERNAME
+  const urlUserMatch = /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([A-Za-z][A-Za-z0-9_]{3,31})(?:\/.*|\?.*)?$/i.exec(
+    trimmed,
+  );
+  if (urlUserMatch && urlUserMatch[1]) {
+    const reserved = new Set(['joinchat', 'addstickers', 'addemoji', 'proxy', 'socks', 'share', 's', 'c', 'iv']);
+    if (reserved.has(urlUserMatch[1].toLowerCase())) {
+      return null;
+    }
+    return {
+      kind: 'username',
+      value: urlUserMatch[1],
+      normalized: `@${urlUserMatch[1]}`,
+    };
+  }
+
+  // @username or bare username
+  const plainUserMatch = /^@?([A-Za-z][A-Za-z0-9_]{3,31})$/.exec(trimmed);
+  if (plainUserMatch && plainUserMatch[1]) {
+    return {
+      kind: 'username',
+      value: plainUserMatch[1],
+      normalized: `@${plainUserMatch[1]}`,
+    };
+  }
+
+  return null;
+}
+
+export function csvEscape(value: string | number | boolean | null | undefined): string {
+  const str = value === null || value === undefined ? '' : String(value);
+  // Mitigate spreadsheet formula injection when exported files are opened in Excel.
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function buildChatsCsv(
+  chats: ReadonlyArray<ChatRecord>,
+  accountNames: ReadonlyMap<string, string>,
+): string {
+  const header = ['Account', 'Account ID', 'Title', 'Type', 'Username', 'Telegram ID', 'Members', 'Role', 'Archived', 'Muted'];
+  const lines = [header.join(',')];
+  for (const chat of chats) {
+    lines.push(
+      [
+        accountNames.get(chat.accountId) ?? chat.accountId,
+        chat.accountId,
+        chat.title,
+        chat.kind,
+        chat.username ? `@${chat.username}` : '',
+        chat.telegramId,
+        chat.memberCount ?? '',
+        chat.role,
+        chat.isArchived ? 'yes' : 'no',
+        chat.isMuted ? 'yes' : 'no',
+      ]
+        .map(csvEscape)
+        .join(','),
+    );
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+export function buildContactsCsv(
+  contacts: ReadonlyArray<ContactRecord>,
+  accountNames: ReadonlyMap<string, string>,
+): string {
+  const header = ['Account', 'First Name', 'Last Name', 'Username', 'Phone', 'Telegram ID', 'Mutual', 'Deleted'];
+  const lines = [header.join(',')];
+  for (const contact of contacts) {
+    lines.push(
+      [
+        accountNames.get(contact.accountId) ?? contact.accountId,
+        contact.firstName,
+        contact.lastName,
+        contact.username ? `@${contact.username}` : '',
+        contact.phoneNumber ?? '',
+        contact.telegramId,
+        contact.isMutualContact ? 'yes' : 'no',
+        contact.isDeleted ? 'yes' : 'no',
+      ]
+        .map(csvEscape)
+        .join(','),
+    );
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+

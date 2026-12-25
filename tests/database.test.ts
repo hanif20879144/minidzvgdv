@@ -16,9 +16,9 @@ describe('AppDatabase migrations and cascade cleanup', () => {
     return db;
   }
 
-  it('applies schema migration v1 and stores 64-bit IDs as text', () => {
+  it('applies schema migration v2 and stores 64-bit IDs as text', () => {
     const db = createDb();
-    expect(db.getSchemaVersion()).toBe(1);
+    expect(db.getSchemaVersion()).toBe(2);
 
     db.upsertAccount({
       id: 'acc_alpha',
@@ -40,9 +40,39 @@ describe('AppDatabase migrations and cascade cleanup', () => {
     expect(accounts[0]?.telegramId).toBe('90071992547409931');
     expect(accounts[0]?.firstName).toBe('বাংলা');
     expect(accounts[0]?.isActive).toBe(true);
+    expect(accounts[0]?.label).toBeNull();
+    expect(accounts[0]?.notes).toBeNull();
+
+    db.updateAccountMeta('acc_alpha', 'Main Work', 'Keep muted');
+    db.updateAccountName('acc_alpha', 'Updated', 'Name');
+    const updated = db.getAccountById('acc_alpha');
+    expect(updated?.label).toBe('Main Work');
+    expect(updated?.notes).toBe('Keep muted');
+    expect(updated?.firstName).toBe('Updated');
+    expect(updated?.lastName).toBe('Name');
+
+    // Re-upserting account sync data preserves local label/notes.
+    db.upsertAccount({
+      id: 'acc_alpha',
+      telegramId: '90071992547409931',
+      firstName: 'Synced',
+      lastName: 'Again',
+      username: 'bangla_user',
+      phoneNumber: null,
+      photoLocalPath: null,
+      status: 'ready',
+      connectionState: 'ready',
+      lastSyncedAt: '2026-12-25T00:00:00.000Z',
+      lastError: null,
+      createdAt: '2026-12-24T00:00:00.000Z',
+    });
+    const afterSync = db.getAccountById('acc_alpha');
+    expect(afterSync?.label).toBe('Main Work');
+    expect(afterSync?.notes).toBe('Keep muted');
+    expect(afterSync?.firstName).toBe('Synced');
   });
 
-  it('deduplicates all-accounts chat and contact views and cascades deletes on logout', () => {
+  it('deduplicates all-accounts chat and contact views, supports non-deduped listing, and cascades deletes', () => {
     const db = createDb();
     for (const [id, tg] of [
       ['acc_1', '1001'],
@@ -75,6 +105,7 @@ describe('AppDatabase migrations and cascade cleanup', () => {
         memberCount: 100,
         role: 'owner',
         isArchived: false,
+        isMuted: false,
         photoLocalPath: null,
         upgradedFromBasicGroupId: null,
         updatedAt: now,
@@ -88,6 +119,7 @@ describe('AppDatabase migrations and cascade cleanup', () => {
         memberCount: null,
         role: 'admin',
         isArchived: true,
+        isMuted: true,
         photoLocalPath: null,
         upgradedFromBasicGroupId: null,
         updatedAt: now,
@@ -104,6 +136,7 @@ describe('AppDatabase migrations and cascade cleanup', () => {
         memberCount: 100,
         role: 'member',
         isArchived: false,
+        isMuted: false,
         photoLocalPath: null,
         upgradedFromBasicGroupId: null,
         updatedAt: now,
@@ -126,13 +159,25 @@ describe('AppDatabase migrations and cascade cleanup', () => {
     ]);
 
     expect(db.listChats({ scope: 'all', accountId: null, category: 'channels' })).toHaveLength(1);
+    expect(
+      db.listChats({ scope: 'all', accountId: null, category: 'channels', dedupe: false }),
+    ).toHaveLength(2);
     expect(db.listChats({ scope: 'all', accountId: null, category: 'groups' })).toHaveLength(1);
+
+    db.updateChatArchived('acc_1', '-100500', true);
+    db.updateChatMuted('acc_1', '-100500', true);
+    const acc1Channels = db.listChats({ scope: 'selected', accountId: 'acc_1', category: 'channels' });
+    expect(acc1Channels[0]?.isArchived).toBe(true);
+    expect(acc1Channels[0]?.isMuted).toBe(true);
+
+    db.deleteChat('acc_2', '-100500');
+    expect(db.listChats({ scope: 'selected', accountId: 'acc_2', category: 'channels' })).toHaveLength(0);
+    expect(db.listChats({ scope: 'selected', accountId: 'acc_1', category: 'channels' })).toHaveLength(1);
 
     // Logout cascade for acc_1 removes acc_1 rows while keeping acc_2 intact.
     expect(db.deleteAccountCascade('acc_1')).toBe(true);
     expect(db.listChats({ scope: 'selected', accountId: 'acc_1', category: 'groups' })).toHaveLength(0);
     expect(db.listContacts({ scope: 'selected', accountId: 'acc_1' })).toHaveLength(0);
-    expect(db.listChats({ scope: 'selected', accountId: 'acc_2', category: 'channels' })).toHaveLength(1);
   });
 
   it('persists light and dark theme settings', () => {

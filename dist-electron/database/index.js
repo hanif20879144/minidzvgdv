@@ -68,6 +68,15 @@ const MIGRATIONS = [
       );
     `,
     },
+    {
+        version: 2,
+        name: 'chat_mute_and_account_meta',
+        sql: `
+      ALTER TABLE chats ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE accounts ADD COLUMN label TEXT;
+      ALTER TABLE accounts ADD COLUMN notes TEXT;
+    `,
+    },
 ];
 class AppDatabase {
     db;
@@ -78,10 +87,15 @@ class AppDatabase {
     stmtUpsertAccount;
     stmtUpdateAccountStatus;
     stmtUpdateAccountSyncTime;
+    stmtUpdateAccountName;
+    stmtUpdateAccountMeta;
     stmtDeleteAccount;
     stmtDeleteChatsByAccount;
+    stmtDeleteChat;
     stmtUpsertChat;
     stmtUpdateChatMemberCount;
+    stmtUpdateChatArchived;
+    stmtUpdateChatMuted;
     stmtDeleteContactsByAccount;
     stmtUpsertContact;
     stmtGetSetting;
@@ -121,15 +135,18 @@ class AppDatabase {
       WHERE id = @id
     `);
         this.stmtUpdateAccountSyncTime = this.db.prepare('UPDATE accounts SET last_synced_at = @last_synced_at WHERE id = @id');
+        this.stmtUpdateAccountName = this.db.prepare('UPDATE accounts SET first_name = @first_name, last_name = @last_name WHERE id = @id');
+        this.stmtUpdateAccountMeta = this.db.prepare('UPDATE accounts SET label = @label, notes = @notes WHERE id = @id');
         this.stmtDeleteAccount = this.db.prepare('DELETE FROM accounts WHERE id = ?');
         this.stmtDeleteChatsByAccount = this.db.prepare('DELETE FROM chats WHERE account_id = ?');
+        this.stmtDeleteChat = this.db.prepare('DELETE FROM chats WHERE account_id = ? AND telegram_id = ?');
         this.stmtUpsertChat = this.db.prepare(`
       INSERT INTO chats (
         account_id, telegram_id, kind, title, username, member_count, role,
-        is_archived, photo_local_path, upgraded_from_basic_group_id, updated_at
+        is_archived, is_muted, photo_local_path, upgraded_from_basic_group_id, updated_at
       ) VALUES (
         @account_id, @telegram_id, @kind, @title, @username, @member_count, @role,
-        @is_archived, @photo_local_path, @upgraded_from_basic_group_id, @updated_at
+        @is_archived, @is_muted, @photo_local_path, @upgraded_from_basic_group_id, @updated_at
       )
       ON CONFLICT(account_id, telegram_id) DO UPDATE SET
         kind = excluded.kind,
@@ -138,6 +155,7 @@ class AppDatabase {
         member_count = COALESCE(excluded.member_count, chats.member_count),
         role = excluded.role,
         is_archived = excluded.is_archived,
+        is_muted = excluded.is_muted,
         photo_local_path = COALESCE(excluded.photo_local_path, chats.photo_local_path),
         upgraded_from_basic_group_id = excluded.upgraded_from_basic_group_id,
         updated_at = excluded.updated_at
@@ -145,6 +163,16 @@ class AppDatabase {
         this.stmtUpdateChatMemberCount = this.db.prepare(`
       UPDATE chats
       SET member_count = @member_count, updated_at = @updated_at
+      WHERE account_id = @account_id AND telegram_id = @telegram_id
+    `);
+        this.stmtUpdateChatArchived = this.db.prepare(`
+      UPDATE chats
+      SET is_archived = @is_archived, updated_at = @updated_at
+      WHERE account_id = @account_id AND telegram_id = @telegram_id
+    `);
+        this.stmtUpdateChatMuted = this.db.prepare(`
+      UPDATE chats
+      SET is_muted = @is_muted, updated_at = @updated_at
       WHERE account_id = @account_id AND telegram_id = @telegram_id
     `);
         this.stmtDeleteContactsByAccount = this.db.prepare('DELETE FROM contacts WHERE account_id = ?');
@@ -241,8 +269,22 @@ class AppDatabase {
     updateAccountSyncTime(id, isoTimestamp) {
         this.stmtUpdateAccountSyncTime.run({ id, last_synced_at: isoTimestamp });
     }
+    updateAccountName(id, firstName, lastName) {
+        this.stmtUpdateAccountName.run({ id, first_name: firstName, last_name: lastName });
+    }
+    updateAccountMeta(id, label, notes) {
+        this.stmtUpdateAccountMeta.run({
+            id,
+            label: label && label.trim().length > 0 ? label.trim() : null,
+            notes: notes && notes.trim().length > 0 ? notes.trim() : null,
+        });
+    }
     deleteAccountCascade(accountId) {
         const info = this.stmtDeleteAccount.run(accountId);
+        return info.changes > 0;
+    }
+    deleteChat(accountId, telegramId) {
+        const info = this.stmtDeleteChat.run(accountId, telegramId);
         return info.changes > 0;
     }
     replaceChatsForAccount(accountId, chats) {
@@ -258,6 +300,7 @@ class AppDatabase {
                     member_count: chat.memberCount,
                     role: chat.role,
                     is_archived: chat.isArchived ? 1 : 0,
+                    is_muted: chat.isMuted ? 1 : 0,
                     photo_local_path: chat.photoLocalPath,
                     upgraded_from_basic_group_id: chat.upgradedFromBasicGroupId,
                     updated_at: chat.updatedAt,
@@ -276,6 +319,7 @@ class AppDatabase {
             member_count: chat.memberCount,
             role: chat.role,
             is_archived: chat.isArchived ? 1 : 0,
+            is_muted: chat.isMuted ? 1 : 0,
             photo_local_path: chat.photoLocalPath,
             upgraded_from_basic_group_id: chat.upgradedFromBasicGroupId,
             updated_at: chat.updatedAt,
@@ -286,6 +330,22 @@ class AppDatabase {
             account_id: accountId,
             telegram_id: telegramId,
             member_count: memberCount,
+            updated_at: new Date().toISOString(),
+        });
+    }
+    updateChatArchived(accountId, telegramId, isArchived) {
+        this.stmtUpdateChatArchived.run({
+            account_id: accountId,
+            telegram_id: telegramId,
+            is_archived: isArchived ? 1 : 0,
+            updated_at: new Date().toISOString(),
+        });
+    }
+    updateChatMuted(accountId, telegramId, isMuted) {
+        this.stmtUpdateChatMuted.run({
+            account_id: accountId,
+            telegram_id: telegramId,
+            is_muted: isMuted ? 1 : 0,
             updated_at: new Date().toISOString(),
         });
     }
@@ -309,7 +369,8 @@ class AppDatabase {
         const rows = this.db
             .prepare(`SELECT * FROM chats ${whereClause} ORDER BY title COLLATE NOCASE ASC`)
             .all(params);
-        if (options.scope === 'all') {
+        const shouldDedupe = options.scope === 'all' && options.dedupe !== false;
+        if (shouldDedupe) {
             const seen = new Set();
             const unique = [];
             for (const row of rows) {
@@ -419,6 +480,8 @@ class AppDatabase {
             lastSyncedAt: row.last_synced_at,
             lastError: row.last_error,
             isActive: selectedAccountId !== null && row.id === selectedAccountId,
+            label: row.label ?? null,
+            notes: row.notes ?? null,
             createdAt: row.created_at,
         };
     }
@@ -432,6 +495,7 @@ class AppDatabase {
             memberCount: row.member_count,
             role: row.role,
             isArchived: row.is_archived === 1,
+            isMuted: row.is_muted === 1,
             photoUrl: this.photoUrlBuilder(row.photo_local_path),
             upgradedFromBasicGroupId: row.upgraded_from_basic_group_id,
             updatedAt: row.updated_at,

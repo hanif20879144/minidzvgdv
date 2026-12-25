@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, RefreshCw } from 'lucide-react';
+import { Plus, RefreshCw, UserPlus } from 'lucide-react';
 import type {
   AccountRecord,
   AppEventPayload,
   AppSettingsSnapshot,
   AuthFlowSnapshot,
+  BulkJobSnapshot,
   ChatRecord,
+  ChatTargetRef,
   ContactRecord,
   DashboardCounts,
   SyncProgressState,
   ThemeMode,
 } from '../shared/types';
 import { AuthFlowModal } from './components/AuthFlowModal';
+import { BulkEditProfileModal } from './components/BulkEditProfileModal';
+import { BulkJobDrawer } from './components/BulkJobDrawer';
+import { JoinChatModal } from './components/JoinChatModal';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { AccountsPage } from './pages/AccountsPage';
 import { ChatsPage } from './pages/ChatsPage';
@@ -72,6 +77,9 @@ export function App() {
   const [loadingData, setLoadingData] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [bulkJob, setBulkJob] = useState<BulkJobSnapshot | null>(null);
+  const [joinModalAccountIds, setJoinModalAccountIds] = useState<string[] | null>(null);
+  const [editProfileAccountIds, setEditProfileAccountIds] = useState<string[] | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -89,8 +97,8 @@ export function App() {
       }
       const [countsRes, channelsRes, groupsRes, contactsRes] = await Promise.all([
         bridge.getDashboardCounts({ scope: targetScope, accountId }),
-        bridge.listChats({ scope: targetScope, accountId, category: 'channels' }),
-        bridge.listChats({ scope: targetScope, accountId, category: 'groups' }),
+        bridge.listChats({ scope: targetScope, accountId, category: 'channels', dedupe: false }),
+        bridge.listChats({ scope: targetScope, accountId, category: 'groups', dedupe: false }),
         bridge.listContacts({ scope: targetScope, accountId }),
       ]);
 
@@ -128,6 +136,7 @@ export function App() {
         setAccounts(res.data.accounts);
         setAuthFlow(res.data.authFlow);
         setSyncMap(res.data.syncProgressByAccount);
+        setBulkJob(res.data.bulkJob);
       } else {
         setGlobalError(res.message);
       }
@@ -150,6 +159,9 @@ export function App() {
         case 'settings-updated':
           setSettings(event.payload);
           break;
+        case 'bulk-job':
+          setBulkJob(event.payload);
+          break;
         case 'data-updated':
           void refreshData(scope, settings.selectedAccountId);
           break;
@@ -169,8 +181,8 @@ export function App() {
     let cancelled = false;
     void Promise.all([
       bridge.getDashboardCounts({ scope, accountId: settings.selectedAccountId }),
-      bridge.listChats({ scope, accountId: settings.selectedAccountId, category: 'channels' }),
-      bridge.listChats({ scope, accountId: settings.selectedAccountId, category: 'groups' }),
+      bridge.listChats({ scope, accountId: settings.selectedAccountId, category: 'channels', dedupe: false }),
+      bridge.listChats({ scope, accountId: settings.selectedAccountId, category: 'groups', dedupe: false }),
       bridge.listContacts({ scope, accountId: settings.selectedAccountId }),
     ]).then(([countsRes, channelsRes, groupsRes, contactsRes]) => {
       if (cancelled) {
@@ -317,12 +329,101 @@ export function App() {
       setAccounts(res.data.accounts);
       setAuthFlow(res.data.authFlow);
       setSyncMap({});
+      setBulkJob(null);
       setCounts(DEFAULT_COUNTS);
       setChannels([]);
       setGroups([]);
       setContacts([]);
       setSection('dashboard');
     } else {
+      setGlobalError(res.message);
+    }
+  };
+
+  const handleBulkLeave = async (targets: ChatTargetRef[], delaySeconds: number) => {
+    if (!bridge) {
+      return;
+    }
+    setGlobalError(null);
+    const res = await bridge.startBulkLeave({ targets, delaySeconds });
+    if (res.ok) {
+      setBulkJob(res.data);
+    } else {
+      setGlobalError(res.message);
+    }
+  };
+
+  const handleBulkArchive = async (targets: ChatTargetRef[], archived: boolean) => {
+    if (!bridge) {
+      return;
+    }
+    setGlobalError(null);
+    const res = await bridge.startBulkArchive({ targets, archived });
+    if (res.ok) {
+      setBulkJob(res.data);
+    } else {
+      setGlobalError(res.message);
+    }
+  };
+
+  const handleBulkMute = async (targets: ChatTargetRef[], muted: boolean) => {
+    if (!bridge) {
+      return;
+    }
+    setGlobalError(null);
+    const res = await bridge.startBulkMute({ targets, muted });
+    if (res.ok) {
+      setBulkJob(res.data);
+    } else {
+      setGlobalError(res.message);
+    }
+  };
+
+  const handleBulkSyncAccounts = async (accountIds: string[]) => {
+    if (!bridge) {
+      return;
+    }
+    setGlobalError(null);
+    const res = await bridge.bulkSyncAccounts({ accountIds });
+    if (!res.ok) {
+      setGlobalError(res.message);
+    }
+  };
+
+  const handleBulkReconnectAccounts = async (accountIds: string[]) => {
+    if (!bridge) {
+      return;
+    }
+    setGlobalError(null);
+    const res = await bridge.bulkReconnectAccounts({ accountIds });
+    if (!res.ok) {
+      setGlobalError(res.message);
+    }
+  };
+
+  const handleUpdateAccountMeta = async (
+    accountId: string,
+    label: string | null,
+    notes: string | null,
+  ) => {
+    if (!bridge) {
+      return;
+    }
+    const res = await bridge.updateAccountMeta({ accountId, label, notes });
+    if (res.ok) {
+      setAccounts((prev) => prev.map((a) => (a.id === res.data.id ? res.data : a)));
+    } else {
+      setGlobalError(res.message);
+    }
+  };
+
+  const handleExportCsv = async (defaultFilename: string, content: string) => {
+    if (!bridge) {
+      return;
+    }
+    setGlobalError(null);
+    const res = await bridge.exportCsv({ defaultFilename, content });
+    if (!res.ok) {
       setGlobalError(res.message);
     }
   };
@@ -357,7 +458,22 @@ export function App() {
             {showSetupGate ? 'First-run setup' : SECTION_TITLES[section]}
           </h1>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
+            {accounts.length > 0 && section !== 'settings' && (
+              <button
+                type="button"
+                disabled={!electronConnected}
+                onClick={() =>
+                  setJoinModalAccountIds(
+                    selectedAccount ? [selectedAccount.id] : accounts.map((a) => a.id),
+                  )
+                }
+                className="inline-flex items-center gap-2 whitespace-nowrap rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-[#1C2430]"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                <span>Join chat</span>
+              </button>
+            )}
             {selectedAccount && section !== 'accounts' && section !== 'settings' && (
               <button
                 type="button"
@@ -417,40 +533,73 @@ export function App() {
               selectedAccountId={settings.selectedAccountId}
               loading={loadingData}
               canAddAccount={canAddAccount}
+              electronConnected={electronConnected}
               onAddAccount={() => void handleAddAccount()}
               onSelectAccount={(id) => void handleSelectAccount(id)}
               onSyncAccount={(id) => void handleSync(id)}
               onReconnectAccount={(id) => void handleReconnect(id)}
               onLogoutAccount={(id) => void handleLogout(id)}
+              onOpenJoinModal={(ids) => setJoinModalAccountIds(ids)}
+              onOpenEditProfileModal={(ids) => setEditProfileAccountIds(ids)}
+              onBulkSyncAccounts={(ids) => void handleBulkSyncAccounts(ids)}
+              onBulkReconnectAccounts={(ids) => void handleBulkReconnectAccounts(ids)}
+              onUpdateAccountMeta={(id, label, notes) =>
+                void handleUpdateAccountMeta(id, label, notes)
+              }
             />
           ) : section === 'channels' ? (
             <ChatsPage
               category="channels"
               chats={channels}
+              accounts={accounts}
               loading={loadingData}
               error={globalError}
               isOffline={!settings.isOnline}
+              electronConnected={electronConnected}
               scope={scope}
               onScopeChange={setScope}
+              onOpenJoinModal={() =>
+                setJoinModalAccountIds(
+                  selectedAccount ? [selectedAccount.id] : accounts.map((a) => a.id),
+                )
+              }
+              onBulkLeave={(targets, delay) => void handleBulkLeave(targets, delay)}
+              onBulkArchive={(targets, archived) => void handleBulkArchive(targets, archived)}
+              onBulkMute={(targets, muted) => void handleBulkMute(targets, muted)}
+              onExportCsv={(file, content) => void handleExportCsv(file, content)}
             />
           ) : section === 'groups' ? (
             <ChatsPage
               category="groups"
               chats={groups}
+              accounts={accounts}
               loading={loadingData}
               error={globalError}
               isOffline={!settings.isOnline}
+              electronConnected={electronConnected}
               scope={scope}
               onScopeChange={setScope}
+              onOpenJoinModal={() =>
+                setJoinModalAccountIds(
+                  selectedAccount ? [selectedAccount.id] : accounts.map((a) => a.id),
+                )
+              }
+              onBulkLeave={(targets, delay) => void handleBulkLeave(targets, delay)}
+              onBulkArchive={(targets, archived) => void handleBulkArchive(targets, archived)}
+              onBulkMute={(targets, muted) => void handleBulkMute(targets, muted)}
+              onExportCsv={(file, content) => void handleExportCsv(file, content)}
             />
           ) : section === 'contacts' ? (
             <ContactsPage
               contacts={contacts}
+              accounts={accounts}
               loading={loadingData}
               error={globalError}
               isOffline={!settings.isOnline}
+              electronConnected={electronConnected}
               scope={scope}
               onScopeChange={setScope}
+              onExportCsv={(file, content) => void handleExportCsv(file, content)}
             />
           ) : (
             <SettingsPage
@@ -491,6 +640,65 @@ export function App() {
         onCancel={() => {
           if (bridge) void bridge.cancelPendingLogin();
         }}
+      />
+
+      <JoinChatModal
+        open={joinModalAccountIds !== null}
+        accounts={accounts}
+        initialSelectedAccountIds={joinModalAccountIds ?? []}
+        onClose={() => setJoinModalAccountIds(null)}
+        onResolveTarget={(target, accountId) => {
+          if (!bridge) {
+            return Promise.resolve({
+              ok: false,
+              errorCode: 'NO_DESKTOP',
+              message: 'Desktop runtime required.',
+            });
+          }
+          return bridge.resolveJoinTarget({ target, accountId });
+        }}
+        onStartJoin={async (input) => {
+          if (!bridge) {
+            return {
+              ok: false,
+              errorCode: 'NO_DESKTOP',
+              message: 'Desktop runtime required.',
+            };
+          }
+          const res = await bridge.startBulkJoin(input);
+          if (res.ok) {
+            setBulkJob(res.data);
+          }
+          return res;
+        }}
+      />
+
+      <BulkEditProfileModal
+        open={editProfileAccountIds !== null}
+        accounts={accounts.filter((a) => (editProfileAccountIds ?? []).includes(a.id))}
+        onClose={() => setEditProfileAccountIds(null)}
+        onSubmit={async (input) => {
+          if (!bridge) {
+            return {
+              ok: false,
+              errorCode: 'NO_DESKTOP',
+              message: 'Desktop runtime required.',
+            };
+          }
+          const res = await bridge.startBulkEditProfile(input);
+          if (res.ok) {
+            setBulkJob(res.data);
+          }
+          return res;
+        }}
+      />
+
+      <BulkJobDrawer
+        job={bulkJob}
+        onCancel={() => {
+          if (bridge) void bridge.cancelBulkJob();
+        }}
+        onDismiss={() => setBulkJob(null)}
       />
     </div>
   );

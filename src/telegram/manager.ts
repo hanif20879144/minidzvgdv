@@ -8,17 +8,24 @@ import type {
 import {
   describeAuthorizationState,
   extractPrimaryUsername,
+  formatDisplayName,
   isNonRetryableAuthError,
   isSessionTerminatedError,
   mapConnectionState,
   maskPhoneNumber,
   parseRetryAfterSeconds,
+  parseTelegramTarget,
   toTelegramIdString,
 } from '../shared/domain';
 import type {
   AccountRecord,
   AuthFlowSnapshot,
+  BulkItemResult,
+  BulkJobSnapshot,
+  BulkOperationKind,
+  ChatTargetRef,
   ConnectionStateLabel,
+  JoinPreviewResult,
   SyncProgressState,
 } from '../shared/types';
 import type { AppDatabase } from '../database';
@@ -52,6 +59,7 @@ export interface AccountManagerCallbacks {
   onAccountsChanged: (accounts: AccountRecord[]) => void;
   onSyncProgress: (progress: SyncProgressState) => void;
   onDataUpdated: (accountId: string) => void;
+  onBulkJobChanged?: (job: BulkJobSnapshot | null) => void;
   onLog: (level: 'info' | 'warn' | 'error', msg: string) => void;
   appVersion: string;
   deviceModel: string;
@@ -70,6 +78,8 @@ export class TelegramAccountManager {
   private pendingClient: ManagedClient | null = null;
   private pendingAuthFlow: AuthFlowSnapshot | null = null;
   private pendingLastPhoneNumber: string | null = null;
+  private currentBulkJob: BulkJobSnapshot | null = null;
+  private bulkCancelRequested = false;
   private isOnline = true;
 
   constructor(
@@ -93,6 +103,49 @@ export class TelegramAccountManager {
 
   getAuthFlowSnapshot(): AuthFlowSnapshot | null {
     return this.pendingAuthFlow ? { ...this.pendingAuthFlow } : null;
+  }
+
+  getBulkJobSnapshot(): BulkJobSnapshot | null {
+    return this.currentBulkJob ? this.cloneBulkJob(this.currentBulkJob) : null;
+  }
+
+  cancelBulkJob(): void {
+    if (this.currentBulkJob && this.currentBulkJob.status === 'running') {
+      this.bulkCancelRequested = true;
+    }
+  }
+
+  private cloneBulkJob(job: BulkJobSnapshot): BulkJobSnapshot {
+    return {
+      ...job,
+      items: job.items.map((item) => ({ ...item })),
+    };
+  }
+
+  private emitBulkJob(job: BulkJobSnapshot | null): void {
+    this.currentBulkJob = job;
+    this.callbacks.onBulkJobChanged?.(job ? this.cloneBulkJob(job) : null);
+  }
+
+  private assertNoRunningBulkJob(): void {
+    if (this.currentBulkJob && this.currentBulkJob.status === 'running') {
+      throw new Error('Another bulk operation is currently running. Wait for it to finish or cancel it first.');
+    }
+  }
+
+  private getAccountDisplayName(accountId: string): string {
+    const rec = this.db.getAccountById(accountId);
+    if (!rec) {
+      return accountId;
+    }
+    return formatDisplayName(rec.firstName, rec.lastName);
+  }
+
+  private async sleepCancelable(ms: number): Promise<void> {
+    const end = Date.now() + ms;
+    while (Date.now() < end && !this.bulkCancelRequested) {
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(250, end - Date.now())));
+    }
   }
 
   getSyncProgressMap(): Record<string, SyncProgressState> {
@@ -777,7 +830,606 @@ export class TelegramAccountManager {
     return results;
   }
 
+  async bulkSyncAccounts(accountIds: ReadonlyArray<string>): Promise<SyncProgressState[]> {
+    const results: SyncProgressState[] = [];
+    for (const accountId of accountIds) {
+      const managed = this.activeClients.get(accountId);
+      if (managed && managed.isAuthorized && managed.syncEngine) {
+        results.push(await this.syncAccount(accountId));
+      }
+    }
+    return results;
+  }
+
+  async bulkReconnectAccounts(accountIds: ReadonlyArray<string>): Promise<AccountRecord[]> {
+    const updated: AccountRecord[] = [];
+    for (const accountId of accountIds) {
+      try {
+        updated.push(await this.reconnectSingleAccount(accountId));
+      } catch (err) {
+        const parsed = extractTdError(err);
+        this.callbacks.onLog('warn', `Failed to reconnect ${accountId}: ${parsed.message}`);
+      }
+    }
+    this.emitAccounts();
+    return updated;
+  }
+
+  private pickReadyClient(preferredAccountId?: string): ManagedClient {
+    if (preferredAccountId) {
+      const preferred = this.activeClients.get(preferredAccountId);
+      if (preferred && preferred.isAuthorized) {
+        return preferred;
+      }
+    }
+    for (const managed of this.activeClients.values()) {
+      if (managed.isAuthorized) {
+        return managed;
+      }
+    }
+    throw new Error('No connected Telegram account is available to resolve this link.');
+  }
+
+  async resolveJoinTarget(rawTarget: string, preferredAccountId?: string): Promise<JoinPreviewResult> {
+    const parsed = parseTelegramTarget(rawTarget);
+    if (!parsed) {
+      throw new Error('Enter a valid @username, t.me/username, or t.me/+invite link.');
+    }
+    const managed = this.pickReadyClient(preferredAccountId);
+
+    if (parsed.kind === 'invite') {
+      const info = await managed.client.invoke({
+        _: 'checkChatInviteLink',
+        invite_link: parsed.value,
+      });
+      let chatTypeLabel = 'Group';
+      if (info.type._ === 'inviteLinkChatTypeChannel') {
+        chatTypeLabel = 'Channel';
+      } else if (info.type._ === 'inviteLinkChatTypeSupergroup') {
+        chatTypeLabel = 'Supergroup';
+      }
+      return {
+        kind: 'invite',
+        normalizedTarget: parsed.normalized,
+        title: info.title,
+        description: info.description,
+        memberCount: info.member_count > 0 ? info.member_count : null,
+        isPublic: info.is_public,
+        createsJoinRequest: info.creates_join_request,
+        chatTypeLabel,
+      };
+    }
+
+    const chat = await managed.client.invoke({
+      _: 'searchPublicChat',
+      username: parsed.value,
+    });
+    let chatTypeLabel: string;
+    let memberCount: number | null = null;
+    let description = '';
+    if (chat.type._ === 'chatTypeSupergroup') {
+      chatTypeLabel = chat.type.is_channel ? 'Channel' : 'Supergroup';
+      try {
+        const sg = await managed.client.invoke({
+          _: 'getSupergroup',
+          supergroup_id: chat.type.supergroup_id,
+        });
+        memberCount = sg.member_count > 0 ? sg.member_count : null;
+      } catch {
+        memberCount = null;
+      }
+      try {
+        const full = await managed.client.invoke({
+          _: 'getSupergroupFullInfo',
+          supergroup_id: chat.type.supergroup_id,
+        });
+        description = full.description;
+        if (memberCount === null && full.member_count > 0) {
+          memberCount = full.member_count;
+        }
+      } catch {
+        // Preview description is optional.
+      }
+    } else if (chat.type._ === 'chatTypeBasicGroup') {
+      chatTypeLabel = 'Basic group';
+    } else {
+      throw new Error('This username belongs to a user or bot, not a group or channel.');
+    }
+
+    return {
+      kind: 'username',
+      normalizedTarget: parsed.normalized,
+      title: chat.title,
+      description,
+      memberCount,
+      isPublic: true,
+      createsJoinRequest: false,
+      chatTypeLabel,
+    };
+  }
+
+  private createBulkJob(kind: BulkOperationKind, title: string, items: BulkItemResult[]): BulkJobSnapshot {
+    this.bulkCancelRequested = false;
+    const job: BulkJobSnapshot = {
+      id: `job_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      kind,
+      title,
+      status: 'running',
+      total: items.length,
+      completed: 0,
+      succeeded: 0,
+      skipped: 0,
+      failed: 0,
+      retryAfterSeconds: null,
+      items,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    this.emitBulkJob(job);
+    return job;
+  }
+
+  private async runBulkJobLoop(
+    job: BulkJobSnapshot,
+    delayMs: number,
+    executeItem: (item: BulkItemResult) => Promise<{
+      status: 'success' | 'skipped' | 'error';
+      message: string;
+    }>,
+  ): Promise<void> {
+    const affectedAccounts = new Set<string>();
+    try {
+      for (let i = 0; i < job.items.length; i += 1) {
+        const item = job.items[i];
+        if (!item) {
+          continue;
+        }
+        if (this.bulkCancelRequested) {
+          for (let j = i; j < job.items.length; j += 1) {
+            const rem = job.items[j];
+            if (rem && rem.status === 'pending') {
+              rem.status = 'skipped';
+              rem.message = 'Cancelled';
+              job.skipped += 1;
+              job.completed += 1;
+            }
+          }
+          job.status = 'cancelled';
+          job.finishedAt = new Date().toISOString();
+          this.emitBulkJob(job);
+          return;
+        }
+
+        item.status = 'running';
+        item.message = 'Processing…';
+        this.emitBulkJob(job);
+
+        try {
+          const outcome = await executeItem(item);
+          item.status = outcome.status;
+          item.message = outcome.message;
+          if (outcome.status === 'success') {
+            job.succeeded += 1;
+            affectedAccounts.add(item.accountId);
+          } else if (outcome.status === 'skipped') {
+            job.skipped += 1;
+          } else {
+            job.failed += 1;
+          }
+        } catch (err) {
+          const parsed = extractTdError(err);
+          const retryAfter = parseRetryAfterSeconds(parsed.code, parsed.message);
+          if (retryAfter !== null) {
+            item.status = 'rate_limited';
+            item.message = `Rate limited (wait ${retryAfter}s)`;
+            job.failed += 1;
+            job.completed += 1;
+            job.retryAfterSeconds = retryAfter;
+            for (let j = i + 1; j < job.items.length; j += 1) {
+              const rem = job.items[j];
+              if (rem && rem.status === 'pending') {
+                rem.status = 'skipped';
+                rem.message = 'Paused due to Telegram rate limit';
+                job.skipped += 1;
+                job.completed += 1;
+              }
+            }
+            job.status = 'rate_limited';
+            job.finishedAt = new Date().toISOString();
+            this.callbacks.onLog('warn', `Bulk job ${job.kind} paused by FLOOD_WAIT (${retryAfter}s).`);
+            this.emitBulkJob(job);
+            return;
+          }
+          item.status = 'error';
+          item.message = parsed.message || 'Operation failed';
+          job.failed += 1;
+        }
+
+        job.completed += 1;
+        this.emitBulkJob(job);
+
+        if (i < job.items.length - 1 && delayMs > 0 && !this.bulkCancelRequested) {
+          await this.sleepCancelable(delayMs);
+        }
+      }
+
+      job.status = 'completed';
+      job.finishedAt = new Date().toISOString();
+      this.emitBulkJob(job);
+    } finally {
+      for (const accountId of affectedAccounts) {
+        this.callbacks.onDataUpdated(accountId);
+      }
+      this.emitAccounts();
+    }
+  }
+
+  async startBulkJoin(
+    rawTarget: string,
+    accountIds: ReadonlyArray<string>,
+    delaySeconds: number,
+  ): Promise<BulkJobSnapshot> {
+    this.assertNoRunningBulkJob();
+    const parsed = parseTelegramTarget(rawTarget);
+    if (!parsed) {
+      throw new Error('Enter a valid @username, t.me/username, or t.me/+invite link.');
+    }
+
+    const uniqueAccountIds = [...new Set(accountIds)];
+    const items: BulkItemResult[] = uniqueAccountIds.map((accountId) => ({
+      key: `${accountId}:${parsed.normalized}`,
+      accountId,
+      accountName: this.getAccountDisplayName(accountId),
+      targetLabel: parsed.normalized,
+      status: 'pending',
+      message: 'Waiting',
+    }));
+
+    const job = this.createBulkJob('join_chat', `Join ${parsed.normalized}`, items);
+
+    void this.runBulkJobLoop(job, delaySeconds * 1000, async (item) => {
+      const managed = this.activeClients.get(item.accountId);
+      if (!managed || !managed.isAuthorized) {
+        return { status: 'skipped', message: 'Account is not connected' };
+      }
+
+      if (parsed.kind === 'invite') {
+        try {
+          const joinResult = await managed.client.invoke({
+            _: 'joinChatByInviteLink',
+            invite_link: parsed.value,
+          });
+          if (joinResult._ === 'chatJoinResultRequestSent') {
+            return { status: 'success', message: 'Join request sent' };
+          }
+          if (joinResult._ === 'chatJoinResultGuardBotApprovalRequired') {
+            return { status: 'skipped', message: 'Guard bot approval required in Telegram app' };
+          }
+          if (joinResult._ === 'chatJoinResultDeclined') {
+            return { status: 'error', message: 'Join request declined' };
+          }
+          const joined = await managed.client.invoke({
+            _: 'getChat',
+            chat_id: joinResult.chat_id,
+          });
+          this.db.upsertChat({
+            accountId: item.accountId,
+            telegramId: toTelegramIdString(joined.id),
+            kind:
+              joined.type._ === 'chatTypeSupergroup' && joined.type.is_channel
+                ? 'channel'
+                : joined.type._ === 'chatTypeSupergroup'
+                  ? 'supergroup'
+                  : 'basic_group',
+            title: joined.title || parsed.normalized,
+            username: null,
+            memberCount: null,
+            role: 'member',
+            isArchived: false,
+            isMuted: false,
+            photoLocalPath: null,
+            upgradedFromBasicGroupId: null,
+            updatedAt: new Date().toISOString(),
+          });
+          return { status: 'success', message: `Joined ${joined.title}` };
+        } catch (err) {
+          const tdErr = extractTdError(err);
+          if (/USER_ALREADY_PARTICIPANT/i.test(tdErr.message)) {
+            return { status: 'skipped', message: 'Already a member' };
+          }
+          if (/INVITE_REQUEST_SENT/i.test(tdErr.message)) {
+            return { status: 'success', message: 'Join request sent' };
+          }
+          throw err;
+        }
+      }
+
+      const chat = await managed.client.invoke({
+        _: 'searchPublicChat',
+        username: parsed.value,
+      });
+      if (chat.type._ !== 'chatTypeSupergroup' && chat.type._ !== 'chatTypeBasicGroup') {
+        return { status: 'error', message: 'Not a group or channel' };
+      }
+      try {
+        await managed.client.invoke({
+          _: 'joinChat',
+          chat_id: chat.id,
+        });
+      } catch (err) {
+        const tdErr = extractTdError(err);
+        if (/USER_ALREADY_PARTICIPANT/i.test(tdErr.message)) {
+          return { status: 'skipped', message: 'Already a member' };
+        }
+        if (/INVITE_REQUEST_SENT/i.test(tdErr.message)) {
+          return { status: 'success', message: 'Join request sent' };
+        }
+        throw err;
+      }
+
+      this.db.upsertChat({
+        accountId: item.accountId,
+        telegramId: toTelegramIdString(chat.id),
+        kind: chat.type._ === 'chatTypeSupergroup' && chat.type.is_channel ? 'channel' : chat.type._ === 'chatTypeSupergroup' ? 'supergroup' : 'basic_group',
+        title: chat.title || parsed.normalized,
+        username: parsed.value,
+        memberCount: null,
+        role: 'member',
+        isArchived: false,
+        isMuted: false,
+        photoLocalPath: null,
+        upgradedFromBasicGroupId: null,
+        updatedAt: new Date().toISOString(),
+      });
+      return { status: 'success', message: `Joined ${chat.title}` };
+    });
+
+    return this.cloneBulkJob(job);
+  }
+
+  async startBulkLeave(
+    targets: ReadonlyArray<ChatTargetRef>,
+    delaySeconds: number,
+  ): Promise<BulkJobSnapshot> {
+    this.assertNoRunningBulkJob();
+    const seen = new Set<string>();
+    const items: BulkItemResult[] = [];
+    for (const t of targets) {
+      const key = `${t.accountId}:${t.telegramId}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      items.push({
+        key,
+        accountId: t.accountId,
+        accountName: this.getAccountDisplayName(t.accountId),
+        targetLabel: t.title || t.telegramId,
+        status: 'pending',
+        message: 'Waiting',
+      });
+    }
+
+    const job = this.createBulkJob(
+      'leave_chats',
+      `Leave ${items.length} selected chat${items.length === 1 ? '' : 's'}`,
+      items,
+    );
+
+    void this.runBulkJobLoop(job, delaySeconds * 1000, async (item) => {
+      const managed = this.activeClients.get(item.accountId);
+      if (!managed || !managed.isAuthorized) {
+        return { status: 'skipped', message: 'Account is not connected' };
+      }
+      const chatIdStr = item.key.slice(item.accountId.length + 1);
+      const chatIdNum = Number(chatIdStr);
+      if (!Number.isSafeInteger(chatIdNum)) {
+        return { status: 'error', message: 'Invalid chat ID' };
+      }
+      try {
+        await managed.client.invoke({
+          _: 'leaveChat',
+          chat_id: chatIdNum,
+        });
+      } catch (err) {
+        const tdErr = extractTdError(err);
+        if (/USER_NOT_PARTICIPANT|CHANNEL_INVALID|CHAT_NOT_FOUND/i.test(tdErr.message)) {
+          this.db.deleteChat(item.accountId, chatIdStr);
+          return { status: 'skipped', message: 'Already left (removed locally)' };
+        }
+        throw err;
+      }
+      this.db.deleteChat(item.accountId, chatIdStr);
+      this.callbacks.onDataUpdated(item.accountId);
+      return { status: 'success', message: 'Left chat' };
+    });
+
+    return this.cloneBulkJob(job);
+  }
+
+  async startBulkArchive(
+    targets: ReadonlyArray<ChatTargetRef>,
+    archived: boolean,
+  ): Promise<BulkJobSnapshot> {
+    this.assertNoRunningBulkJob();
+    const seen = new Set<string>();
+    const items: BulkItemResult[] = [];
+    for (const t of targets) {
+      const key = `${t.accountId}:${t.telegramId}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      items.push({
+        key,
+        accountId: t.accountId,
+        accountName: this.getAccountDisplayName(t.accountId),
+        targetLabel: t.title || t.telegramId,
+        status: 'pending',
+        message: 'Waiting',
+      });
+    }
+
+    const job = this.createBulkJob(
+      archived ? 'archive_chats' : 'unarchive_chats',
+      `${archived ? 'Archive' : 'Unarchive'} ${items.length} chat${items.length === 1 ? '' : 's'}`,
+      items,
+    );
+
+    void this.runBulkJobLoop(job, 250, async (item) => {
+      const managed = this.activeClients.get(item.accountId);
+      if (!managed || !managed.isAuthorized) {
+        return { status: 'skipped', message: 'Account is not connected' };
+      }
+      const chatIdStr = item.key.slice(item.accountId.length + 1);
+      const chatIdNum = Number(chatIdStr);
+      await managed.client.invoke({
+        _: 'addChatToList',
+        chat_id: chatIdNum,
+        chat_list: archived ? { _: 'chatListArchive' } : { _: 'chatListMain' },
+      });
+      this.db.updateChatArchived(item.accountId, chatIdStr, archived);
+      this.callbacks.onDataUpdated(item.accountId);
+      return { status: 'success', message: archived ? 'Archived' : 'Moved to Main' };
+    });
+
+    return this.cloneBulkJob(job);
+  }
+
+  async startBulkMute(
+    targets: ReadonlyArray<ChatTargetRef>,
+    muted: boolean,
+  ): Promise<BulkJobSnapshot> {
+    this.assertNoRunningBulkJob();
+    const seen = new Set<string>();
+    const items: BulkItemResult[] = [];
+    for (const t of targets) {
+      const key = `${t.accountId}:${t.telegramId}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      items.push({
+        key,
+        accountId: t.accountId,
+        accountName: this.getAccountDisplayName(t.accountId),
+        targetLabel: t.title || t.telegramId,
+        status: 'pending',
+        message: 'Waiting',
+      });
+    }
+
+    const job = this.createBulkJob(
+      muted ? 'mute_chats' : 'unmute_chats',
+      `${muted ? 'Mute' : 'Unmute'} ${items.length} chat${items.length === 1 ? '' : 's'}`,
+      items,
+    );
+
+    void this.runBulkJobLoop(job, 250, async (item) => {
+      const managed = this.activeClients.get(item.accountId);
+      if (!managed || !managed.isAuthorized) {
+        return { status: 'skipped', message: 'Account is not connected' };
+      }
+      const chatIdStr = item.key.slice(item.accountId.length + 1);
+      const chatIdNum = Number(chatIdStr);
+      await managed.client.invoke({
+        _: 'setChatNotificationSettings',
+        chat_id: chatIdNum,
+        notification_settings: {
+          _: 'chatNotificationSettings',
+          use_default_mute_for: false,
+          mute_for: muted ? 400 * 86400 : 0,
+          use_default_sound: true,
+          sound_id: '0',
+          use_default_show_preview: true,
+          show_preview: true,
+          use_default_mute_stories: true,
+          mute_stories: false,
+          use_default_story_sound: true,
+          story_sound_id: '0',
+          use_default_show_story_poster: true,
+          show_story_poster: true,
+          use_default_disable_pinned_message_notifications: true,
+          disable_pinned_message_notifications: false,
+          use_default_disable_mention_notifications: true,
+          disable_mention_notifications: false,
+        },
+      });
+      this.db.updateChatMuted(item.accountId, chatIdStr, muted);
+      this.callbacks.onDataUpdated(item.accountId);
+      return { status: 'success', message: muted ? 'Muted' : 'Unmuted' };
+    });
+
+    return this.cloneBulkJob(job);
+  }
+
+  async startBulkEditProfile(input: {
+    accountIds: ReadonlyArray<string>;
+    firstName?: string;
+    lastName?: string;
+    bio?: string;
+    delaySeconds: number;
+  }): Promise<BulkJobSnapshot> {
+    this.assertNoRunningBulkJob();
+    const uniqueAccountIds = [...new Set(input.accountIds)];
+    const items: BulkItemResult[] = uniqueAccountIds.map((accountId) => ({
+      key: `profile:${accountId}`,
+      accountId,
+      accountName: this.getAccountDisplayName(accountId),
+      targetLabel: 'Account profile',
+      status: 'pending',
+      message: 'Waiting',
+    }));
+
+    const job = this.createBulkJob(
+      'edit_profile',
+      `Update profile for ${items.length} account${items.length === 1 ? '' : 's'}`,
+      items,
+    );
+
+    void this.runBulkJobLoop(job, input.delaySeconds * 1000, async (item) => {
+      const managed = this.activeClients.get(item.accountId);
+      if (!managed || !managed.isAuthorized) {
+        return { status: 'skipped', message: 'Account is not connected' };
+      }
+      const existing = this.db.getAccountById(item.accountId);
+      const updates: string[] = [];
+
+      if (input.firstName !== undefined || input.lastName !== undefined) {
+        const nextFirst =
+          input.firstName !== undefined && input.firstName.length > 0
+            ? input.firstName
+            : existing?.firstName || 'User';
+        const nextLast =
+          input.lastName !== undefined ? input.lastName : existing?.lastName ?? '';
+        await managed.client.invoke({
+          _: 'setName',
+          first_name: nextFirst,
+          last_name: nextLast,
+        });
+        this.db.updateAccountName(item.accountId, nextFirst, nextLast);
+        updates.push('name');
+      }
+
+      if (input.bio !== undefined) {
+        await managed.client.invoke({
+          _: 'setBio',
+          bio: input.bio,
+        });
+        updates.push('bio');
+      }
+
+      if (updates.length === 0) {
+        return { status: 'skipped', message: 'No changes specified' };
+      }
+      return { status: 'success', message: `Updated ${updates.join(' & ')}` };
+    });
+
+    return this.cloneBulkJob(job);
+  }
+
   async closeAll(timeoutMs = 5000): Promise<void> {
+    this.bulkCancelRequested = true;
     const all: ManagedClient[] = [...this.activeClients.values()];
     if (this.pendingClient) {
       all.push(this.pendingClient);

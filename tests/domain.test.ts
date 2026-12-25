@@ -6,13 +6,17 @@ import type {
   supergroup,
 } from 'tdlib-types';
 import {
+  buildChatsCsv,
+  buildContactsCsv,
   classifyChat,
   classifyChatMemberRole,
   computeDashboardCounts,
+  csvEscape,
   describeAuthorizationState,
   isNonRetryableAuthError,
   isRetryableNetworkError,
   parseRetryAfterSeconds,
+  parseTelegramTarget,
   redactSensitiveText,
 } from '../src/shared/domain';
 
@@ -339,5 +343,111 @@ describe('429 rate-limit, retry, and redaction helpers', () => {
     expect(sanitized).not.toContain('0123456789abcdef0123456789abcdef');
     expect(sanitized).not.toContain('secret');
     expect(sanitized).not.toContain('12345');
+  });
+});
+
+describe('Telegram target parsing and CSV export helpers', () => {
+  it('parses usernames, t.me links, invite hashes, and tg:// links', () => {
+    expect(parseTelegramTarget('@ExampleGroup')).toEqual({
+      kind: 'username',
+      value: 'ExampleGroup',
+      normalized: '@ExampleGroup',
+    });
+    expect(parseTelegramTarget('example_chan')).toEqual({
+      kind: 'username',
+      value: 'example_chan',
+      normalized: '@example_chan',
+    });
+    expect(parseTelegramTarget('https://t.me/ExampleGroup/42')).toEqual({
+      kind: 'username',
+      value: 'ExampleGroup',
+      normalized: '@ExampleGroup',
+    });
+    expect(parseTelegramTarget('tg://resolve?domain=NewsBD')).toEqual({
+      kind: 'username',
+      value: 'NewsBD',
+      normalized: '@NewsBD',
+    });
+    expect(parseTelegramTarget('https://t.me/+AbCdEf_1234')).toEqual({
+      kind: 'invite',
+      value: 'https://t.me/+AbCdEf_1234',
+      normalized: 'https://t.me/+AbCdEf_1234',
+    });
+    expect(parseTelegramTarget('t.me/joinchat/ZzYyXx9876')).toEqual({
+      kind: 'invite',
+      value: 'https://t.me/+ZzYyXx9876',
+      normalized: 'https://t.me/+ZzYyXx9876',
+    });
+    expect(parseTelegramTarget('tg://join?invite=InviteCode99')).toEqual({
+      kind: 'invite',
+      value: 'https://t.me/+InviteCode99',
+      normalized: 'https://t.me/+InviteCode99',
+    });
+  });
+
+  it('rejects empty, invalid, and reserved Telegram links', () => {
+    expect(parseTelegramTarget('')).toBeNull();
+    expect(parseTelegramTarget('   ')).toBeNull();
+    expect(parseTelegramTarget('ab')).toBeNull();
+    expect(parseTelegramTarget('https://t.me/joinchat')).toBeNull();
+    expect(parseTelegramTarget('https://t.me/addstickers/pack')).toBeNull();
+    expect(parseTelegramTarget('https://example.com/group')).toBeNull();
+  });
+
+  it('escapes CSV values and neutralizes formula injection', () => {
+    expect(csvEscape('plain')).toBe('plain');
+    expect(csvEscape('hello, "world"')).toBe('"hello, ""world"""');
+    expect(csvEscape('=SUM(A1:A2)')).toBe("'=SUM(A1:A2)");
+    expect(csvEscape('+8801700000000')).toBe("'+8801700000000");
+    expect(csvEscape('@user')).toBe("'@user");
+  });
+
+  it('builds UTF-8 BOM CSV output for chats and contacts', () => {
+    const names = new Map<string, string>([['acc_1', 'Work Account']]);
+    const chatsCsv = buildChatsCsv(
+      [
+        {
+          accountId: 'acc_1',
+          telegramId: '-100123',
+          kind: 'channel',
+          title: 'বাংলা, News',
+          username: 'bangla_news',
+          memberCount: 450,
+          role: 'member',
+          isArchived: true,
+          isMuted: false,
+          photoUrl: null,
+          upgradedFromBasicGroupId: null,
+          updatedAt: '2026-12-25T00:00:00.000Z',
+        },
+      ],
+      names,
+    );
+    expect(chatsCsv.startsWith('\uFEFF')).toBe(true);
+    expect(chatsCsv).toContain('"বাংলা, News"');
+    expect(chatsCsv).toContain("'@bangla_news");
+    expect(chatsCsv).toContain(',yes,no');
+
+    const contactsCsv = buildContactsCsv(
+      [
+        {
+          accountId: 'acc_1',
+          telegramId: '999',
+          firstName: 'Rahim',
+          lastName: 'Uddin',
+          username: 'rahim',
+          phoneNumber: '+8801700000000',
+          isDeleted: false,
+          isMutualContact: true,
+          photoUrl: null,
+          updatedAt: '2026-12-25T00:00:00.000Z',
+        },
+      ],
+      names,
+    );
+    expect(contactsCsv.startsWith('\uFEFF')).toBe(true);
+    expect(contactsCsv).toContain('Work Account,Rahim,Uddin');
+    expect(contactsCsv).toContain("'+8801700000000");
+    expect(contactsCsv).toContain(',yes,no');
   });
 });

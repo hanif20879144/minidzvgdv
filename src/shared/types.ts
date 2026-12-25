@@ -61,6 +61,8 @@ export interface AccountRecord {
   lastSyncedAt: string | null;
   lastError: string | null;
   isActive: boolean;
+  label: string | null;
+  notes: string | null;
   createdAt: string;
 }
 
@@ -73,9 +75,61 @@ export interface ChatRecord {
   memberCount: number | null;
   role: MemberRole;
   isArchived: boolean;
+  isMuted: boolean;
   photoUrl: string | null;
   upgradedFromBasicGroupId: string | null;
   updatedAt: string;
+}
+
+export interface ChatTargetRef {
+  accountId: string;
+  telegramId: string;
+  title: string;
+}
+
+export type BulkOperationKind =
+  | 'leave_chats'
+  | 'join_chat'
+  | 'archive_chats'
+  | 'unarchive_chats'
+  | 'mute_chats'
+  | 'unmute_chats'
+  | 'edit_profile';
+
+export interface BulkItemResult {
+  key: string;
+  accountId: string;
+  accountName: string;
+  targetLabel: string;
+  status: 'pending' | 'running' | 'success' | 'skipped' | 'error' | 'rate_limited';
+  message: string;
+}
+
+export interface BulkJobSnapshot {
+  id: string;
+  kind: BulkOperationKind;
+  title: string;
+  status: 'running' | 'completed' | 'cancelled' | 'rate_limited';
+  total: number;
+  completed: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  retryAfterSeconds: number | null;
+  items: BulkItemResult[];
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface JoinPreviewResult {
+  kind: 'username' | 'invite';
+  normalizedTarget: string;
+  title: string;
+  description: string;
+  memberCount: number | null;
+  isPublic: boolean;
+  createsJoinRequest: boolean;
+  chatTypeLabel: string;
 }
 
 export interface ContactRecord {
@@ -152,4 +206,5 @@ export type AppEventPayload =
   | { type: 'accounts-updated'; payload: AccountRecord[] }
   | { type: 'sync-progress'; payload: SyncProgressState }
   | { type: 'data-updated'; payload: { accountId: string } }
-  | { type: 'settings-updated'; payload: AppSettingsSnapshot };
+  | { type: 'settings-updated'; payload: AppSettingsSnapshot }
+  | { type: 'bulk-job'; payload: BulkJobSnapshot | null };

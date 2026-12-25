@@ -1,22 +1,32 @@
+import fs from 'node:fs';
 import path from 'node:path';
-import { ipcMain, net, shell } from 'electron';
+import { dialog, ipcMain, net, shell } from 'electron';
 import type { z } from 'zod';
 import { computeDashboardCounts } from '../shared/domain';
 import {
   IPC_CHANNELS,
   authCodeSchema,
+  bulkAccountsSchema,
   dashboardScopeSchema,
   deleteAllDataSchema,
   emailAddressSchema,
   emailCodeSchema,
+  exportCsvSchema,
   listChatsSchema,
   listContactsSchema,
   logoutAccountSchema,
   passwordSchema,
   phoneNumberSchema,
+  resolveJoinTargetSchema,
   saveCredentialsSchema,
   selectAccountSchema,
   setThemeSchema,
+  startBulkArchiveSchema,
+  startBulkEditProfileSchema,
+  startBulkJoinSchema,
+  startBulkLeaveSchema,
+  startBulkMuteSchema,
+  updateAccountMetaSchema,
   type AppBootstrapState,
 } from '../shared/ipc';
 import type { ApiResult, AppSettingsSnapshot } from '../shared/types';
@@ -67,6 +77,7 @@ function buildBootstrapState(deps: IpcDependencies): AppBootstrapState {
     accounts: deps.db.listAccounts(settings.selectedAccountId),
     authFlow: deps.manager.getAuthFlowSnapshot(),
     syncProgressByAccount: deps.manager.getSyncProgressMap(),
+    bulkJob: deps.manager.getBulkJobSnapshot(),
   };
 }
 
@@ -250,6 +261,7 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
         scope: parsed.data.scope,
         accountId: parsed.data.accountId ?? deps.db.getSelectedAccountId(),
         category: parsed.data.category,
+        dedupe: parsed.data.dedupe,
       }),
     );
   });
@@ -303,6 +315,128 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
       const next = buildBootstrapState(deps);
       deps.broadcastSettings(next.settings);
       return next;
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.resolveJoinTarget, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(resolveJoinTargetSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() =>
+      deps.manager.resolveJoinTarget(parsed.data.target, parsed.data.accountId),
+    );
+  });
+
+  ipcMain.handle(IPC_CHANNELS.startBulkJoin, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(startBulkJoinSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() =>
+      deps.manager.startBulkJoin(
+        parsed.data.target,
+        parsed.data.accountIds,
+        parsed.data.delaySeconds,
+      ),
+    );
+  });
+
+  ipcMain.handle(IPC_CHANNELS.startBulkLeave, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(startBulkLeaveSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() =>
+      deps.manager.startBulkLeave(parsed.data.targets, parsed.data.delaySeconds),
+    );
+  });
+
+  ipcMain.handle(IPC_CHANNELS.startBulkArchive, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(startBulkArchiveSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() =>
+      deps.manager.startBulkArchive(parsed.data.targets, parsed.data.archived),
+    );
+  });
+
+  ipcMain.handle(IPC_CHANNELS.startBulkMute, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(startBulkMuteSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() =>
+      deps.manager.startBulkMute(parsed.data.targets, parsed.data.muted),
+    );
+  });
+
+  ipcMain.handle(IPC_CHANNELS.startBulkEditProfile, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(startBulkEditProfileSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() => deps.manager.startBulkEditProfile(parsed.data));
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cancelBulkJob, () =>
+    safeInvoke(() => {
+      deps.manager.cancelBulkJob();
+      return null;
+    }),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.updateAccountMeta, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(updateAccountMetaSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() => {
+      deps.db.updateAccountMeta(parsed.data.accountId, parsed.data.label, parsed.data.notes);
+      const updated = deps.db.getAccountById(
+        parsed.data.accountId,
+        deps.db.getSelectedAccountId(),
+      );
+      if (!updated) {
+        throw new Error('Account not found.');
+      }
+      return updated;
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.bulkSyncAccounts, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(bulkAccountsSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() => deps.manager.bulkSyncAccounts(parsed.data.accountIds));
+  });
+
+  ipcMain.handle(IPC_CHANNELS.bulkReconnectAccounts, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(bulkAccountsSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(() => deps.manager.bulkReconnectAccounts(parsed.data.accountIds));
+  });
+
+  ipcMain.handle(IPC_CHANNELS.exportCsv, (_evt, raw: unknown) => {
+    const parsed = parseOrFail(exportCsvSchema, raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return safeInvoke(async () => {
+      const result = await dialog.showSaveDialog({
+        title: 'Export CSV',
+        defaultPath: parsed.data.defaultFilename,
+        filters: [{ name: 'CSV Files', extensions: ['csv'] }],
+      });
+      if (result.canceled || !result.filePath) {
+        return { saved: false, fileName: null };
+      }
+      fs.writeFileSync(result.filePath, parsed.data.content, 'utf8');
+      return { saved: true, fileName: path.basename(result.filePath) };
     });
   });
 }

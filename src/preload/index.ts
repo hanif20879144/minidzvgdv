@@ -29,6 +29,17 @@ const IPC_CHANNELS = {
   setTheme: 'tam:set-theme',
   openDataFolder: 'tam:open-data-folder',
   deleteAllLocalData: 'tam:delete-all-local-data',
+  resolveJoinTarget: 'tam:resolve-join-target',
+  startBulkJoin: 'tam:start-bulk-join',
+  startBulkLeave: 'tam:start-bulk-leave',
+  startBulkArchive: 'tam:start-bulk-archive',
+  startBulkMute: 'tam:start-bulk-mute',
+  startBulkEditProfile: 'tam:start-bulk-edit-profile',
+  cancelBulkJob: 'tam:cancel-bulk-job',
+  updateAccountMeta: 'tam:update-account-meta',
+  bulkSyncAccounts: 'tam:bulk-sync-accounts',
+  bulkReconnectAccounts: 'tam:bulk-reconnect-accounts',
+  exportCsv: 'tam:export-csv',
   eventPush: 'tam:event',
 } as const satisfies typeof SharedIpcChannels;
 
@@ -57,6 +68,17 @@ const api: TelegramManagerApi = {
   setTheme: (input) => ipcRenderer.invoke(IPC_CHANNELS.setTheme, input),
   openDataFolder: () => ipcRenderer.invoke(IPC_CHANNELS.openDataFolder),
   deleteAllLocalData: (input) => ipcRenderer.invoke(IPC_CHANNELS.deleteAllLocalData, input),
+  resolveJoinTarget: (input) => ipcRenderer.invoke(IPC_CHANNELS.resolveJoinTarget, input),
+  startBulkJoin: (input) => ipcRenderer.invoke(IPC_CHANNELS.startBulkJoin, input),
+  startBulkLeave: (input) => ipcRenderer.invoke(IPC_CHANNELS.startBulkLeave, input),
+  startBulkArchive: (input) => ipcRenderer.invoke(IPC_CHANNELS.startBulkArchive, input),
+  startBulkMute: (input) => ipcRenderer.invoke(IPC_CHANNELS.startBulkMute, input),
+  startBulkEditProfile: (input) => ipcRenderer.invoke(IPC_CHANNELS.startBulkEditProfile, input),
+  cancelBulkJob: () => ipcRenderer.invoke(IPC_CHANNELS.cancelBulkJob),
+  updateAccountMeta: (input) => ipcRenderer.invoke(IPC_CHANNELS.updateAccountMeta, input),
+  bulkSyncAccounts: (input) => ipcRenderer.invoke(IPC_CHANNELS.bulkSyncAccounts, input),
+  bulkReconnectAccounts: (input) => ipcRenderer.invoke(IPC_CHANNELS.bulkReconnectAccounts, input),
+  exportCsv: (input) => ipcRenderer.invoke(IPC_CHANNELS.exportCsv, input),
   onEvent: (listener: (event: AppEventPayload) => void) => {
     const wrapped = (_event: IpcRendererEvent, payload: AppEventPayload) => {
       listener(payload);

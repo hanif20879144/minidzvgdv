@@ -156,6 +156,7 @@ async function bootstrapApp(): Promise<void> {
       onAccountsChanged: (payload) => broadcast({ type: 'accounts-updated', payload }),
       onSyncProgress: (payload) => broadcast({ type: 'sync-progress', payload }),
       onDataUpdated: (accountId) => broadcast({ type: 'data-updated', payload: { accountId } }),
+      onBulkJobChanged: (payload) => broadcast({ type: 'bulk-job', payload }),
       onLog: (level, msg) => logger[level](msg),
       appVersion: app.getVersion(),
       deviceModel: `${os.platform()} ${os.arch()}`,

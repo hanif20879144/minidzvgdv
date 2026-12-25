@@ -28,6 +28,17 @@ const IPC_CHANNELS = {
     setTheme: 'tam:set-theme',
     openDataFolder: 'tam:open-data-folder',
     deleteAllLocalData: 'tam:delete-all-local-data',
+    resolveJoinTarget: 'tam:resolve-join-target',
+    startBulkJoin: 'tam:start-bulk-join',
+    startBulkLeave: 'tam:start-bulk-leave',
+    startBulkArchive: 'tam:start-bulk-archive',
+    startBulkMute: 'tam:start-bulk-mute',
+    startBulkEditProfile: 'tam:start-bulk-edit-profile',
+    cancelBulkJob: 'tam:cancel-bulk-job',
+    updateAccountMeta: 'tam:update-account-meta',
+    bulkSyncAccounts: 'tam:bulk-sync-accounts',
+    bulkReconnectAccounts: 'tam:bulk-reconnect-accounts',
+    exportCsv: 'tam:export-csv',
     eventPush: 'tam:event',
 };
 const api = {
@@ -55,6 +66,17 @@ const api = {
     setTheme: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.setTheme, input),
     openDataFolder: () => electron_1.ipcRenderer.invoke(IPC_CHANNELS.openDataFolder),
     deleteAllLocalData: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.deleteAllLocalData, input),
+    resolveJoinTarget: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.resolveJoinTarget, input),
+    startBulkJoin: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.startBulkJoin, input),
+    startBulkLeave: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.startBulkLeave, input),
+    startBulkArchive: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.startBulkArchive, input),
+    startBulkMute: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.startBulkMute, input),
+    startBulkEditProfile: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.startBulkEditProfile, input),
+    cancelBulkJob: () => electron_1.ipcRenderer.invoke(IPC_CHANNELS.cancelBulkJob),
+    updateAccountMeta: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.updateAccountMeta, input),
+    bulkSyncAccounts: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.bulkSyncAccounts, input),
+    bulkReconnectAccounts: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.bulkReconnectAccounts, input),
+    exportCsv: (input) => electron_1.ipcRenderer.invoke(IPC_CHANNELS.exportCsv, input),
     onEvent: (listener) => {
         const wrapped = (_event, payload) => {
             listener(payload);

@@ -131,6 +131,7 @@ async function bootstrapApp() {
         onAccountsChanged: (payload) => broadcast({ type: 'accounts-updated', payload }),
         onSyncProgress: (payload) => broadcast({ type: 'sync-progress', payload }),
         onDataUpdated: (accountId) => broadcast({ type: 'data-updated', payload: { accountId } }),
+        onBulkJobChanged: (payload) => broadcast({ type: 'bulk-job', payload }),
         onLog: (level, msg) => logger_1.logger[level](msg),
         appVersion: electron_1.app.getVersion(),
         deviceModel: `${node_os_1.default.platform()} ${node_os_1.default.arch()}`,

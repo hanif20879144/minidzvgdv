@@ -79,6 +79,16 @@ class AccountSyncEngine {
                 }
                 break;
             }
+            case 'updateChatNotificationSettings': {
+                const existing = this.chats.get(update.chat_id);
+                if (existing) {
+                    this.chats.set(update.chat_id, {
+                        ...existing,
+                        notification_settings: update.notification_settings,
+                    });
+                }
+                break;
+            }
             case 'updateUser': {
                 this.users.set(update.user.id, update.user);
                 if (update.user.profile_photo?.small) {
@@ -239,6 +249,7 @@ class AccountSyncEngine {
                     memberCount: classification.memberCount,
                     role: classification.role,
                     isArchived: this.archivedChatIds.has(chat.id),
+                    isMuted: (chat.notification_settings?.mute_for ?? 0) > 0,
                     photoLocalPath,
                     upgradedFromBasicGroupId: classification.upgradedFromBasicGroupId,
                     updatedAt: now,

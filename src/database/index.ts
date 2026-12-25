@@ -79,6 +79,15 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       );
     `,
   },
+  {
+    version: 2,
+    name: 'chat_mute_and_account_meta',
+    sql: `
+      ALTER TABLE chats ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE accounts ADD COLUMN label TEXT;
+      ALTER TABLE accounts ADD COLUMN notes TEXT;
+    `,
+  },
 ];
 
 interface AccountRow {
@@ -93,6 +102,8 @@ interface AccountRow {
   connection_state: ConnectionStateLabel;
   last_synced_at: string | null;
   last_error: string | null;
+  label: string | null;
+  notes: string | null;
   created_at: string;
 }
 
@@ -105,6 +116,7 @@ interface ChatRow {
   member_count: number | null;
   role: MemberRole;
   is_archived: number;
+  is_muted: number;
   photo_local_path: string | null;
   upgraded_from_basic_group_id: string | null;
   updated_at: string;
@@ -134,6 +146,7 @@ export interface ChatUpsertInput {
   memberCount: number | null;
   role: MemberRole;
   isArchived: boolean;
+  isMuted?: boolean;
   photoLocalPath: string | null;
   upgradedFromBasicGroupId: string | null;
   updatedAt: string;
@@ -162,10 +175,15 @@ export class AppDatabase {
   private readonly stmtUpsertAccount: Database.Statement;
   private readonly stmtUpdateAccountStatus: Database.Statement;
   private readonly stmtUpdateAccountSyncTime: Database.Statement;
+  private readonly stmtUpdateAccountName: Database.Statement;
+  private readonly stmtUpdateAccountMeta: Database.Statement;
   private readonly stmtDeleteAccount: Database.Statement;
   private readonly stmtDeleteChatsByAccount: Database.Statement;
+  private readonly stmtDeleteChat: Database.Statement;
   private readonly stmtUpsertChat: Database.Statement;
   private readonly stmtUpdateChatMemberCount: Database.Statement;
+  private readonly stmtUpdateChatArchived: Database.Statement;
+  private readonly stmtUpdateChatMuted: Database.Statement;
   private readonly stmtDeleteContactsByAccount: Database.Statement;
   private readonly stmtUpsertContact: Database.Statement;
   private readonly stmtGetSetting: Database.Statement;
@@ -216,18 +234,27 @@ export class AppDatabase {
     this.stmtUpdateAccountSyncTime = this.db.prepare(
       'UPDATE accounts SET last_synced_at = @last_synced_at WHERE id = @id',
     );
+    this.stmtUpdateAccountName = this.db.prepare(
+      'UPDATE accounts SET first_name = @first_name, last_name = @last_name WHERE id = @id',
+    );
+    this.stmtUpdateAccountMeta = this.db.prepare(
+      'UPDATE accounts SET label = @label, notes = @notes WHERE id = @id',
+    );
     this.stmtDeleteAccount = this.db.prepare('DELETE FROM accounts WHERE id = ?');
 
     this.stmtDeleteChatsByAccount = this.db.prepare(
       'DELETE FROM chats WHERE account_id = ?',
     );
+    this.stmtDeleteChat = this.db.prepare(
+      'DELETE FROM chats WHERE account_id = ? AND telegram_id = ?',
+    );
     this.stmtUpsertChat = this.db.prepare(`
       INSERT INTO chats (
         account_id, telegram_id, kind, title, username, member_count, role,
-        is_archived, photo_local_path, upgraded_from_basic_group_id, updated_at
+        is_archived, is_muted, photo_local_path, upgraded_from_basic_group_id, updated_at
       ) VALUES (
         @account_id, @telegram_id, @kind, @title, @username, @member_count, @role,
-        @is_archived, @photo_local_path, @upgraded_from_basic_group_id, @updated_at
+        @is_archived, @is_muted, @photo_local_path, @upgraded_from_basic_group_id, @updated_at
       )
       ON CONFLICT(account_id, telegram_id) DO UPDATE SET
         kind = excluded.kind,
@@ -236,6 +263,7 @@ export class AppDatabase {
         member_count = COALESCE(excluded.member_count, chats.member_count),
         role = excluded.role,
         is_archived = excluded.is_archived,
+        is_muted = excluded.is_muted,
         photo_local_path = COALESCE(excluded.photo_local_path, chats.photo_local_path),
         upgraded_from_basic_group_id = excluded.upgraded_from_basic_group_id,
         updated_at = excluded.updated_at
@@ -243,6 +271,16 @@ export class AppDatabase {
     this.stmtUpdateChatMemberCount = this.db.prepare(`
       UPDATE chats
       SET member_count = @member_count, updated_at = @updated_at
+      WHERE account_id = @account_id AND telegram_id = @telegram_id
+    `);
+    this.stmtUpdateChatArchived = this.db.prepare(`
+      UPDATE chats
+      SET is_archived = @is_archived, updated_at = @updated_at
+      WHERE account_id = @account_id AND telegram_id = @telegram_id
+    `);
+    this.stmtUpdateChatMuted = this.db.prepare(`
+      UPDATE chats
+      SET is_muted = @is_muted, updated_at = @updated_at
       WHERE account_id = @account_id AND telegram_id = @telegram_id
     `);
 
@@ -376,8 +414,25 @@ export class AppDatabase {
     this.stmtUpdateAccountSyncTime.run({ id, last_synced_at: isoTimestamp });
   }
 
+  updateAccountName(id: string, firstName: string, lastName: string): void {
+    this.stmtUpdateAccountName.run({ id, first_name: firstName, last_name: lastName });
+  }
+
+  updateAccountMeta(id: string, label: string | null, notes: string | null): void {
+    this.stmtUpdateAccountMeta.run({
+      id,
+      label: label && label.trim().length > 0 ? label.trim() : null,
+      notes: notes && notes.trim().length > 0 ? notes.trim() : null,
+    });
+  }
+
   deleteAccountCascade(accountId: string): boolean {
     const info = this.stmtDeleteAccount.run(accountId);
+    return info.changes > 0;
+  }
+
+  deleteChat(accountId: string, telegramId: string): boolean {
+    const info = this.stmtDeleteChat.run(accountId, telegramId);
     return info.changes > 0;
   }
 
@@ -394,6 +449,7 @@ export class AppDatabase {
           member_count: chat.memberCount,
           role: chat.role,
           is_archived: chat.isArchived ? 1 : 0,
+          is_muted: chat.isMuted ? 1 : 0,
           photo_local_path: chat.photoLocalPath,
           upgraded_from_basic_group_id: chat.upgradedFromBasicGroupId,
           updated_at: chat.updatedAt,
@@ -413,6 +469,7 @@ export class AppDatabase {
       member_count: chat.memberCount,
       role: chat.role,
       is_archived: chat.isArchived ? 1 : 0,
+      is_muted: chat.isMuted ? 1 : 0,
       photo_local_path: chat.photoLocalPath,
       upgraded_from_basic_group_id: chat.upgradedFromBasicGroupId,
       updated_at: chat.updatedAt,
@@ -428,10 +485,29 @@ export class AppDatabase {
     });
   }
 
+  updateChatArchived(accountId: string, telegramId: string, isArchived: boolean): void {
+    this.stmtUpdateChatArchived.run({
+      account_id: accountId,
+      telegram_id: telegramId,
+      is_archived: isArchived ? 1 : 0,
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  updateChatMuted(accountId: string, telegramId: string, isMuted: boolean): void {
+    this.stmtUpdateChatMuted.run({
+      account_id: accountId,
+      telegram_id: telegramId,
+      is_muted: isMuted ? 1 : 0,
+      updated_at: new Date().toISOString(),
+    });
+  }
+
   listChats(options: {
     scope: 'selected' | 'all';
     accountId: string | null;
     category?: 'channels' | 'groups';
+    dedupe?: boolean;
   }): ChatRecord[] {
     if (options.scope === 'selected' && !options.accountId) {
       return [];
@@ -456,7 +532,8 @@ export class AppDatabase {
       .prepare(`SELECT * FROM chats ${whereClause} ORDER BY title COLLATE NOCASE ASC`)
       .all(params) as ChatRow[];
 
-    if (options.scope === 'all') {
+    const shouldDedupe = options.scope === 'all' && options.dedupe !== false;
+    if (shouldDedupe) {
       const seen = new Set<string>();
       const unique: ChatRecord[] = [];
       for (const row of rows) {
@@ -586,6 +663,8 @@ export class AppDatabase {
       lastSyncedAt: row.last_synced_at,
       lastError: row.last_error,
       isActive: selectedAccountId !== null && row.id === selectedAccountId,
+      label: row.label ?? null,
+      notes: row.notes ?? null,
       createdAt: row.created_at,
     };
   }
@@ -600,6 +679,7 @@ export class AppDatabase {
       memberCount: row.member_count,
       role: row.role,
       isArchived: row.is_archived === 1,
+      isMuted: row.is_muted === 1,
       photoUrl: this.photoUrlBuilder(row.photo_local_path),
       upgradedFromBasicGroupId: row.upgraded_from_basic_group_id,
       updatedAt: row.updated_at,

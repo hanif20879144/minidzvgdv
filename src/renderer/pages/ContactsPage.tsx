@@ -1,31 +1,46 @@
 import { useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Search } from 'lucide-react';
-import { formatDisplayName } from '../../shared/domain';
-import type { ContactRecord } from '../../shared/types';
+import { Copy, Download, Search } from 'lucide-react';
+import { buildContactsCsv, formatDisplayName } from '../../shared/domain';
+import type { AccountRecord, ContactRecord } from '../../shared/types';
 import { Avatar } from '../components/Avatar';
 import { formatRelativeTimestamp } from '../lib/format';
 
 interface ContactsPageProps {
   contacts: ContactRecord[];
+  accounts: AccountRecord[];
   loading: boolean;
   error: string | null;
   isOffline: boolean;
+  electronConnected: boolean;
   scope: 'selected' | 'all';
   onScopeChange: (scope: 'selected' | 'all') => void;
+  onExportCsv: (defaultFilename: string, content: string) => void;
 }
 
 export function ContactsPage({
   contacts,
+  accounts,
   loading,
   error,
   isOffline,
+  electronConnected,
   scope,
   onScopeChange,
+  onExportCsv,
 }: ContactsPageProps) {
   const [query, setQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [copyNotice, setCopyNotice] = useState<string | null>(null);
   const parentRef = useRef<HTMLDivElement | null>(null);
+
+  const accountNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const acc of accounts) {
+      map.set(acc.id, formatDisplayName(acc.firstName, acc.lastName));
+    }
+    return map;
+  }, [accounts]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -99,11 +114,54 @@ export function ContactsPage({
         </div>
       </div>
 
-      <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-        <span className="font-mono tabular-nums">
-          Showing {filtered.length.toLocaleString()} of {contacts.length.toLocaleString()} contacts
-        </span>
-        {isOffline && <span className="font-medium text-amber-700 dark:text-amber-400">Offline cached data</span>}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex items-center gap-3">
+          <span className="font-mono tabular-nums">
+            Showing {filtered.length.toLocaleString()} of {contacts.length.toLocaleString()} contacts
+          </span>
+          {copyNotice && (
+            <span className="font-medium text-[#1D6FA5] dark:text-[#4FA8E0]">{copyNotice}</span>
+          )}
+          {isOffline && (
+            <span className="font-medium text-amber-700 dark:text-amber-400">Offline cached data</span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={filtered.length === 0}
+            onClick={() => {
+              const usernames = [...new Set(filtered.filter((c) => c.username).map((c) => `@${c.username!}`))];
+              if (usernames.length === 0) {
+                setCopyNotice('No @usernames found.');
+                window.setTimeout(() => setCopyNotice(null), 2500);
+                return;
+              }
+              void navigator.clipboard
+                .writeText(usernames.join('\n'))
+                .then(() => setCopyNotice(`Copied ${usernames.length} username${usernames.length === 1 ? '' : 's'}.`))
+                .catch(() => setCopyNotice('Clipboard access failed.'))
+                .finally(() => window.setTimeout(() => setCopyNotice(null), 2500));
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-[#1C2430]"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            <span>Copy usernames</span>
+          </button>
+          <button
+            type="button"
+            disabled={!electronConnected || filtered.length === 0}
+            onClick={() => {
+              const stamp = new Date().toISOString().slice(0, 10);
+              onExportCsv(`contacts-${stamp}.csv`, buildContactsCsv(filtered, accountNames));
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-[#1C2430]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Export CSV</span>
+          </button>
+        </div>
       </div>
 
       {error && (

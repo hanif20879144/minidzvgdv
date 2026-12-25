@@ -5,10 +5,13 @@ import type {
   AppEventPayload,
   AppSettingsSnapshot,
   AuthFlowSnapshot,
+  BulkJobSnapshot,
   ChatRecord,
+  ChatTargetRef,
   ContactRecord,
   CredentialStatus,
   DashboardCounts,
+  JoinPreviewResult,
   SyncProgressState,
   ThemeMode,
 } from './types';
@@ -38,6 +41,17 @@ export const IPC_CHANNELS = {
   setTheme: 'tam:set-theme',
   openDataFolder: 'tam:open-data-folder',
   deleteAllLocalData: 'tam:delete-all-local-data',
+  resolveJoinTarget: 'tam:resolve-join-target',
+  startBulkJoin: 'tam:start-bulk-join',
+  startBulkLeave: 'tam:start-bulk-leave',
+  startBulkArchive: 'tam:start-bulk-archive',
+  startBulkMute: 'tam:start-bulk-mute',
+  startBulkEditProfile: 'tam:start-bulk-edit-profile',
+  cancelBulkJob: 'tam:cancel-bulk-job',
+  updateAccountMeta: 'tam:update-account-meta',
+  bulkSyncAccounts: 'tam:bulk-sync-accounts',
+  bulkReconnectAccounts: 'tam:bulk-reconnect-accounts',
+  exportCsv: 'tam:export-csv',
   eventPush: 'tam:event',
 } as const;
 
@@ -115,6 +129,7 @@ export const listChatsSchema = z.object({
   accountId: accountIdSchema.nullable(),
   scope: z.enum(['selected', 'all']),
   category: z.enum(['channels', 'groups']),
+  dedupe: z.boolean().optional(),
 });
 
 export const listContactsSchema = z.object({
@@ -130,11 +145,80 @@ export const deleteAllDataSchema = z.object({
   confirmationText: z.literal('DELETE ALL LOCAL DATA'),
 });
 
+export const chatTargetSchema = z.object({
+  accountId: accountIdSchema,
+  telegramId: z.string().trim().regex(/^-?\d{1,30}$/, 'Invalid chat ID'),
+  title: z.string().max(256),
+});
+
+export const resolveJoinTargetSchema = z.object({
+  target: z.string().trim().min(3, 'Enter a @username or Telegram invite link').max(300),
+  accountId: accountIdSchema.optional(),
+});
+
+export const startBulkJoinSchema = z.object({
+  target: z.string().trim().min(3, 'Enter a @username or Telegram invite link').max(300),
+  accountIds: z.array(accountIdSchema).min(1, 'Select at least one account').max(100),
+  delaySeconds: z.number().int().min(3).max(60),
+});
+
+export const startBulkLeaveSchema = z.object({
+  targets: z.array(chatTargetSchema).min(1, 'Select at least one chat to leave').max(500),
+  delaySeconds: z.number().int().min(1).max(30),
+});
+
+export const startBulkArchiveSchema = z.object({
+  targets: z.array(chatTargetSchema).min(1, 'Select at least one chat').max(500),
+  archived: z.boolean(),
+});
+
+export const startBulkMuteSchema = z.object({
+  targets: z.array(chatTargetSchema).min(1, 'Select at least one chat').max(500),
+  muted: z.boolean(),
+});
+
+export const startBulkEditProfileSchema = z
+  .object({
+    accountIds: z.array(accountIdSchema).min(1, 'Select at least one account').max(100),
+    firstName: z.string().trim().max(64).optional(),
+    lastName: z.string().trim().max(64).optional(),
+    bio: z.string().trim().max(140).optional(),
+    delaySeconds: z.number().int().min(2).max(60),
+  })
+  .refine(
+    (data) =>
+      (data.firstName !== undefined && data.firstName.length > 0) ||
+      data.lastName !== undefined ||
+      data.bio !== undefined,
+    { message: 'Enter at least one field to update (first name, last name, or bio).' },
+  );
+
+export const updateAccountMetaSchema = z.object({
+  accountId: accountIdSchema,
+  label: z.string().trim().max(40).nullable(),
+  notes: z.string().trim().max(500).nullable(),
+});
+
+export const bulkAccountsSchema = z.object({
+  accountIds: z.array(accountIdSchema).min(1, 'Select at least one account').max(100),
+});
+
+export const exportCsvSchema = z.object({
+  defaultFilename: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .regex(/^[a-zA-Z0-9._-]+\.csv$/, 'Filename must end with .csv'),
+  content: z.string().max(15_000_000),
+});
+
 export interface AppBootstrapState {
   settings: AppSettingsSnapshot;
   accounts: AccountRecord[];
   authFlow: AuthFlowSnapshot | null;
   syncProgressByAccount: Record<string, SyncProgressState>;
+  bulkJob: BulkJobSnapshot | null;
 }
 
 export interface TelegramManagerApi {
@@ -157,10 +241,21 @@ export interface TelegramManagerApi {
   syncAccount(input: { accountId: string }): Promise<ApiResult<SyncProgressState>>;
   syncAllAccounts(): Promise<ApiResult<SyncProgressState[]>>;
   getDashboardCounts(input: { scope: 'selected' | 'all'; accountId: string | null }): Promise<ApiResult<DashboardCounts>>;
-  listChats(input: { accountId: string | null; scope: 'selected' | 'all'; category: 'channels' | 'groups' }): Promise<ApiResult<ChatRecord[]>>;
+  listChats(input: { accountId: string | null; scope: 'selected' | 'all'; category: 'channels' | 'groups'; dedupe?: boolean }): Promise<ApiResult<ChatRecord[]>>;
   listContacts(input: { accountId: string | null; scope: 'selected' | 'all' }): Promise<ApiResult<ContactRecord[]>>;
   setTheme(input: { theme: ThemeMode }): Promise<ApiResult<AppSettingsSnapshot>>;
   openDataFolder(): Promise<ApiResult<null>>;
   deleteAllLocalData(input: { confirmationText: 'DELETE ALL LOCAL DATA' }): Promise<ApiResult<AppBootstrapState>>;
+  resolveJoinTarget(input: { target: string; accountId?: string }): Promise<ApiResult<JoinPreviewResult>>;
+  startBulkJoin(input: { target: string; accountIds: string[]; delaySeconds: number }): Promise<ApiResult<BulkJobSnapshot>>;
+  startBulkLeave(input: { targets: ChatTargetRef[]; delaySeconds: number }): Promise<ApiResult<BulkJobSnapshot>>;
+  startBulkArchive(input: { targets: ChatTargetRef[]; archived: boolean }): Promise<ApiResult<BulkJobSnapshot>>;
+  startBulkMute(input: { targets: ChatTargetRef[]; muted: boolean }): Promise<ApiResult<BulkJobSnapshot>>;
+  startBulkEditProfile(input: { accountIds: string[]; firstName?: string; lastName?: string; bio?: string; delaySeconds: number }): Promise<ApiResult<BulkJobSnapshot>>;
+  cancelBulkJob(): Promise<ApiResult<null>>;
+  updateAccountMeta(input: { accountId: string; label: string | null; notes: string | null }): Promise<ApiResult<AccountRecord>>;
+  bulkSyncAccounts(input: { accountIds: string[] }): Promise<ApiResult<SyncProgressState[]>>;
+  bulkReconnectAccounts(input: { accountIds: string[] }): Promise<ApiResult<AccountRecord[]>>;
+  exportCsv(input: { defaultFilename: string; content: string }): Promise<ApiResult<{ saved: boolean; fileName: string | null }>>;
   onEvent(listener: (event: AppEventPayload) => void): () => void;
 }
